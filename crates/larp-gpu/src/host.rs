@@ -15093,6 +15093,12 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Only the presenting window should suspend the title on a direct close.
+/// Before the swap chain exists, leave ordinary window handling in place.
+pub fn is_present_window(hwnd: *mut std::ffi::c_void) -> bool {
+    !hwnd.is_null() && SHOWN_IN.load(Ordering::Acquire) == hwnd as usize
+}
+
 /// What ends the run when the window the picture is shown in is gone
 /// ([`window_gone`]): the runtime's (`larp-hle` lifecycle: the title
 /// suspended as the console ends it, the pipeline cache saved, the process
@@ -15864,6 +15870,15 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // This fallback window is owned by the renderer, so the title's
+    // window hook never sees its close. Keep the swap chain window alive
+    // while the runtime suspends, even if there is no next present.
+    if message == windows::Win32::UI::WindowsAndMessaging::WM_CLOSE
+        && let Some(end) = ON_WINDOW_GONE.get()
+    {
+        end();
+        return LRESULT(0);
+    }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
@@ -17309,5 +17324,52 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn close_routes_in_a_private_process() {
+        const CHILD: &str = "VODKA_CLOSE_TEST_GPU";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(module_path!(), "::close_routes_in_a_private_process")
+                        .split_once("::")
+                        .unwrap()
+                        .1,
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+
+        // Keep the process-wide callback and presentation state private to this test.
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        on_window_gone(|| {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        });
+        let hwnd = HWND(std::ptr::dangling_mut());
+        assert!(!is_present_window(std::ptr::null_mut()));
+        SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+        assert!(is_present_window(hwnd.0));
+        assert!(!is_present_window(std::ptr::without_provenance_mut(2)));
+        let _ = window_proc(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        window_gone(hwnd);
+        window_gone(hwnd);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
     }
 }

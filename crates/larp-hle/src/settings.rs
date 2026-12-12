@@ -408,6 +408,9 @@ pub fn load(path: PathBuf) {
     for o in &mut opts {
         o.running = o.wanted;
         ours(o.def.target, o.written());
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
+        }
     }
     let set: Vec<String> = opts
         .iter()
@@ -1061,11 +1064,11 @@ pub unsafe fn asking(manager: usize) {
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
-    if given.is_empty() {
-        return;
-    }
     if let Some(fps) = live_frame_rate {
         larp_gpu::frame::apply_live_fps(fps);
+    }
+    if given.is_empty() {
+        return;
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does

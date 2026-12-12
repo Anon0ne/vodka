@@ -1331,10 +1331,13 @@ mod tests {
 #[cfg(test)]
 mod output_tests {
     #[test]
-    fn output_dump() {
-        let (at, old, new) = super::output(7680, 4320);
-        assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
-        std::fs::write("/tmp/out_patch.bin", &new).unwrap();
+    fn output_encodes_requested_dimensions_without_a_disk_dump() {
+        for (width, height) in [(7680u32, 4320u32), (2560, 1600), (3440, 1440)] {
+            let (at, old, new) = super::output(width, height);
+            assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
+            assert_eq!(new[1..5], width.to_le_bytes());
+            assert_eq!(new[12..16], height.to_le_bytes());
+        }
     }
 
     #[test]

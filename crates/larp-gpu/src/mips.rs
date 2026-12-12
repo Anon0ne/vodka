@@ -2123,25 +2123,87 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once per frame (`Host::mips_send`,
-/// larpcity #3035): avoids acquiring the global `MIPS` mutex on every split
-/// submission within the same frame. Check the pools at most once a frame,
-/// and only walk their heaps under memory pressure (LarpCity PR #5691).
-///
-/// NOTE: Do NOT call `ID3D12Device1::SetResidencyPriority` on `Hosted::made()`
-/// resources — they are placed resources (`CreatePlacedResource` inside D3D12MA
-/// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
-/// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
+/// The latest title frame checked by a submission, plus one. Zero means
+/// no submission has checked the store yet.
+static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Check the store at the first submission of each title frame. New kept
+/// textures enforce the same limit in `Store::release`. The caller holds
+/// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
-    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-    let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
-        return;
-    }
-    with_mips(|m| m.store.trim());
-    if compact_enabled() {
+    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current()
+        && trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim)
+        && compact_enabled()
+    {
+        // Compaction tries to acquire MIPS itself. The trim guard must be gone.
         check_compaction();
     }
+}
+
+fn trim_store_for_submission(
+    mips: &Mutex<Option<Mips>>,
+    trimmed: &AtomicU64,
+    frame: impl FnOnce() -> u64,
+    trim: impl FnOnce(&mut Store),
+) -> bool {
+    let wait = larp_tracy::zone_fine!("mips: acquire store for submission");
+    let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
+    drop(wait);
+    // The frame may have advanced while we waited for the store.
+    let checked = frame() + 1;
+    if trimmed.load(Relaxed) < checked {
+        let _zone = larp_tracy::zone_fine!("mips: trim retained textures for submission");
+        trim(&mut mips.get_or_insert_with(Mips::default).store);
+        trimmed.store(checked, Relaxed);
+        return true;
+    }
+    false
+}
+
+#[test]
+fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let mut checks = 0;
+    let mut compactions = 0;
+    for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
+        if trim_store_for_submission(&mips, &trimmed, || frame, |_| checks += 1) {
+            assert!(mips.try_lock().is_ok());
+            compactions += 1;
+        }
+    }
+    assert_eq!(checks, 3);
+    assert_eq!(compactions, 3);
+}
+
+#[test]
+fn concurrent_mip_submissions_recheck_under_the_store_lock() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let frame = AtomicU64::new(0);
+    let checks = AtomicU64::new(0);
+    let ready = std::sync::Barrier::new(3);
+    let wait = std::sync::Barrier::new(3);
+
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                // Both callers miss the fast path in frame zero.
+                assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
+                ready.wait();
+                wait.wait();
+                trim_store_for_submission(&mips, &trimmed, || frame.load(Relaxed), |_| {
+                    checks.fetch_add(1, Relaxed);
+                });
+            });
+        }
+        ready.wait();
+        frame.store(1, Relaxed);
+        wait.wait();
+    });
+
+    assert_eq!(checks.load(Relaxed), 1);
+    assert_eq!(trimmed.load(Relaxed), 2);
 }
 
 // ---------------------------------------------------------------------------

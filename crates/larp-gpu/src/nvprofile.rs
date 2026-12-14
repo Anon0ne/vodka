@@ -1,7 +1,5 @@
-//! NVIDIA shader heap for this RTX test runner. The value is a byte count.
-//! Preserve existing associations and never change a shared profile.
-//! Only a newly created dedicated profile may be written. The launcher
-//! verifies the exact executable before starting gameplay.
+//! RTX fork profile policy. Match the raw setting used on our test machine.
+//! Leave existing setting values alone. This does not measure allocated VRAM.
 
 use std::ffi::c_void;
 
@@ -235,7 +233,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
-    let name = text(file).ok_or("the program's file name does not fit an NVAPI string")?;
+    let mut name = text(file).ok_or("the program's file name does not fit an NVAPI string")?;
 
     let mut handle: Handle = std::ptr::null_mut();
     // SAFETY: an out pointer for the session's handle.
@@ -253,6 +251,14 @@ fn write(api: &Api) -> Result<Done, Refused> {
     // pointers for the profile and the application's record.
     let found =
         unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *application) };
+    // Profile Inspector can register just the executable name. Keep the
+    // path-specific association first and never retry a real driver error.
+    let found = if found == EXECUTABLE_NOT_FOUND {
+        // SAFETY: same live session and outputs, terminated NVAPI filename.
+        unsafe { (api.find_application_by_name)(session.handle, name.as_mut_ptr(), &mut profile, &mut *application) }
+    } else {
+        found
+    };
     let added = found == EXECUTABLE_NOT_FOUND;
     let mut created = false;
     if added {

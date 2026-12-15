@@ -4,6 +4,17 @@
 
 This fork tests small changes to [skuza’s VODKA](https://github.com/skuza-oss/vodka), built on LARP. The goal is **60 rendered frames per second** with fewer stalls when driving. A 60 FPS cap gives the game 16.67 ms per frame. We report generated frames separately. We haven't demonstrated sustained 60 FPS on our laptop.
 
+## 0.7.5 RTX test branch
+
+This branch builds on upstream 926b76cb. The release link above still points to the published package. The 0.7.5 runner here is a source test build.
+
+- Carries the descriptor refusal, streamed mip iteration and NVIDIA profile changes described below. Keeps up to four root constants inline. The previous table lock batching patch is unnecessary because this version records directly into the worker's state.
+- Uses the fed heap placement from [Vodka #2256](https://github.com/skuza-oss/vodka/pull/2256) and adapts the loose window approach from [#1615](https://github.com/skuza-oss/vodka/pull/1615) for RGB32 buffer views. Test the same lighting and texture locations again before drawing visual conclusions.
+- Reports the first indirect drop reason per signature, respects explicit DRED off settings and separates mip store attempts, trims and budget queries in fine Tracy traces. Early list scheduling stays on its own branch.
+- Shortens a missing runtime hint to fit F10. Tests now cover the existing texture worker policy at 16, 17 and 24 logical processors and an explicit override. The default worker counts are unchanged.
+
+Windows validation at 7f3dc694 on an RTX 5070 Ti Laptop GPU passed 1,065 GPU tests and 432 HLE tests. The normal runs skipped 41 and 4 tests respectively. Three additional D3D12 runs passed for mapped windows and both fed heap modes. The GPU diagnostics build check passed. Gameplay FPS, image quality and behavior on other hardware still need testing.
+
 ## Windows setup
 
 1. **Protect your saves.** Close the game and launcher. Run `.\vodka.exe config` in your existing installation and copy the entire reported `data` folder to a safe location. Check that the copy contains your save manifests and settings. A portable installation may use a different path from the Windows default of `%LOCALAPPDATA%\larp\data`.

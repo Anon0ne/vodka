@@ -2696,15 +2696,19 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     if last.load(Relaxed) == frame {
         return false;
     }
-    let mut guard = match mips.try_write() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return false,
+    let mut guard = {
+        let _zone = larp_tracy::zone_fine!("mips: try store for submission");
+        match mips.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        }
     };
     if last.swap(frame, Relaxed) == frame {
         return false;
     }
     if let Some(m) = guard.as_mut() {
+        let _zone = larp_tracy::zone_fine!("mips: trim retained textures for submission");
         m.store.trim();
         if std::ptr::eq(mips, &MIPS) {
             sync_kept_bytes(m);

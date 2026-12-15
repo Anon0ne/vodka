@@ -41,7 +41,7 @@ enum Root {
     None,
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
-    Constants(Vec<u32>),
+    Constants(smallvec::SmallVec<[u32; 4]>),
     /// A root view's GPU address, and the size the engine's setter stored
     /// for it right before the bind (`crate::rootsize`; 0: none).
     View(u64, u64),
@@ -4247,7 +4247,7 @@ impl State {
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+            set(roots, slot, Root::Constants(smallvec::SmallVec::new()));
         }
         if let Root::Constants(c) = &mut roots[s] {
             let end = offset as usize + values.len();
@@ -12280,6 +12280,28 @@ mod tests {
         assert!(starts.iter().all(|p| p.chunk == 20));
         let word_off = (starts[0].offset / 4) as usize;
         assert_eq!(&backing[word_off..word_off + 6], &[1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn short_root_constants_stay_inline_and_preserve_partial_writes() {
+        let mut s = State::default();
+        s.set_constants(false, 2, &[7, 8], 2);
+        s.set_constants(false, 2, &[3], 1);
+        s.set_constants(true, 2, &[9], 0);
+        let Root::Constants(c) = &s.roots(false)[2] else { panic!() };
+        assert_eq!(c.as_slice(), &[0, 3, 7, 8]);
+        assert!(!c.spilled());
+        s.set_constants(false, 2, &[11], 6);
+        let Root::Constants(c) = &s.roots(false)[2] else { panic!() };
+        assert_eq!(c.as_slice(), &[0, 3, 7, 8, 0, 0, 11]);
+        let Root::Constants(c) = &s.roots(true)[2] else { panic!() };
+        assert_eq!(c.as_slice(), &[9]);
+        s.set_view(false, 2, 0x1000, 16);
+        s.set_constants(false, 2, &[1], 1);
+        let Root::Constants(c) = &s.roots(false)[2] else { panic!() };
+        assert_eq!(c.as_slice(), &[0, 1]);
+        assert!(!c.spilled());
+        assert!(std::mem::size_of::<Root>() <= 32);
     }
 
     #[test]

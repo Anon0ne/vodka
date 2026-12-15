@@ -3752,7 +3752,7 @@ fn buffer_srv_on(
                 once!(
                     offset,
                     element,
-                    placement = shadow.placement(),
+                    fed = shadow.fed(),
                     has_grids = shadow.has_grids(),
                     "buffer view: not on an element of its host copy, left null"
                 );

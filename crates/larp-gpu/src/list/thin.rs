@@ -2269,13 +2269,27 @@ extern "system" fn copy_texture_region_x(
 /// Both translation and abandonment must skip complete payloads, including
 /// inline data that happens to look like an upload command.
 #[inline]
+fn next_command<'a>(stream: &mut &'a [u64]) -> Option<(u64, &'a [u64])> {
+    let (&header, rest) = stream.split_first()?;
+    let (args, next) = rest.split_at(((header >> 16) as usize).min(rest.len()));
+    *stream = next;
+    Some((header & 0xffff, args))
+}
+
+#[inline]
 fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
-    std::iter::from_fn(move || {
-        let (&header, rest) = stream.split_first()?;
-        let (args, next) = rest.split_at(((header >> 16) as usize).min(rest.len()));
-        stream = next;
-        Some((header & 0xffff, args))
-    })
+    std::iter::from_fn(move || next_command(&mut stream))
+}
+
+// Only these setters touch draw state alone. Leave the next abandonment
+// check (every 64th call) and all other commands to the outer loop.
+#[inline]
+fn following_bind<'a>(stream: &mut &'a [u64], calls: &mut u64) -> Option<(u64, &'a [u64])> {
+    if *calls % 64 == 63 || !matches!(stream.first()? & 0xffff, TABLE | ROOT_VIEW) {
+        return None;
+    }
+    *calls += 1;
+    next_command(stream)
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last
@@ -2284,7 +2298,8 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    for (op, w) in commands(stream) {
+    let mut stream = stream;
+    while let Some((op, w)) = next_command(&mut stream) {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
@@ -2347,15 +2362,21 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             GRAPHICS_CONSTANTS => {
                 state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
             }
-            TABLE => {
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
-                let (handle, layout) = (w[1], noted.then_some(w[2]));
-                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
-            }
-            ROOT_VIEW => {
-                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
-                let (address, size) = (w[1], w[2]);
-                with_state(list, |_, s| s.set_view(compute, slot, address, size));
+            TABLE | ROOT_VIEW => {
+                with_state(list, |_, s| {
+                    let mut bind = (op, w);
+                    loop {
+                        let (op, w) = bind;
+                        let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
+                        if op == TABLE {
+                            s.set_table_noted(compute, slot, w[1], (w[0] & 2 != 0).then_some(w[2]));
+                        } else {
+                            s.set_view(compute, slot, w[1], w[2]);
+                        }
+                        let Some(next) = following_bind(&mut stream, &mut calls) else { break };
+                        bind = next;
+                    }
+                });
             }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
@@ -2488,6 +2509,30 @@ const MINE: [(usize, *const ()); 56] = [
 #[cfg(test)]
 mod scheduler_tests {
     use super::*;
+
+    #[test]
+    fn binding_runs_stop_before_other_commands_and_abandonment_polls() {
+        let words = [TABLE | (3 << 16), 2, 7, 9, ROOT_VIEW | (3 << 16), 1, 8, 16, CLOSE];
+        let mut stream = words.as_slice();
+        let mut calls = 62;
+        assert_eq!(following_bind(&mut stream, &mut calls), Some((TABLE, &words[1..4])));
+        assert_eq!(calls, 63);
+        assert_eq!(following_bind(&mut stream, &mut calls), None);
+        assert_eq!(stream, &words[4..]);
+        assert_eq!(next_command(&mut stream), Some((ROOT_VIEW, &words[5..8])));
+        calls = 64;
+        assert_eq!(following_bind(&mut stream, &mut calls), None);
+        assert_eq!(calls, 64);
+        assert_eq!(next_command(&mut stream), Some((CLOSE, &words[9..])));
+        assert_eq!(following_bind(&mut stream, &mut calls), None);
+
+        let mut stream = words.as_slice();
+        let mut calls = 1;
+        assert_eq!(following_bind(&mut stream, &mut calls), Some((TABLE, &words[1..4])));
+        assert_eq!(following_bind(&mut stream, &mut calls), Some((ROOT_VIEW, &words[5..8])));
+        assert_eq!(calls, 3);
+        assert_eq!(stream, &[CLOSE]);
+    }
 
     #[test]
     fn translator_priority_preserves_the_existing_normal_overrides() {

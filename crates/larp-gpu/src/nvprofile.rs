@@ -1,6 +1,12 @@
-//! RTX fork profile policy. Match the raw setting used on our test machine.
-//! Leave existing setting values alone. This does not measure allocated VRAM.
-
+//! Look up the current executable by path first, then by filename only
+//! if the driver reports no match. Do not change an existing profile's
+//! setting. If the value differs, report it for manual review.
+//!
+//! A newly created profile uses the raw value labelled 2048 MiB in
+//! Profile Inspector. This undocumented setting does not measure actual
+//! allocated memory. Writing the driver database requires elevation via
+//! the separate nvprofile command. The association persists until removed
+//! in the driver profile editor.
 use std::ffi::c_void;
 
 /// NVAPI's driver settings functions, by their numbers for
@@ -16,12 +22,12 @@ const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
 const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
-/// The setting and the exact heap size in bytes.
+/// The setting and requested raw profile value.
 const SETTING: u32 = 0x001A_BC0F;
-const HEAP_BYTES: u32 = 2048 << 20;
+const REQUESTED_VALUE: u32 = 2048 << 20;
 
 /// The profile a program with none is put into.
-const PROFILE: &str = "Vodka RTX test 2048 MiB";
+const PROFILE: &str = "Vodka 2048 MiB";
 
 /// `NvAPI_Status` values with a meaning here.
 const SETTING_NOT_FOUND: i32 = -160;
@@ -216,7 +222,7 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
 }
 
 fn requested_heap(before: u32, created: bool) -> Option<u32> {
-    (created || before == HEAP_BYTES).then_some(HEAP_BYTES)
+    (created || before == REQUESTED_VALUE).then_some(REQUESTED_VALUE)
 }
 
 #[test]
@@ -298,7 +304,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
     let now = requested_heap(before, created).ok_or_else(|| {
-        format!("existing profile has {before:#010x}, expected 2048 MiB; profile left unchanged")
+        format!("existing profile has {before:#010x}, requested {REQUESTED_VALUE:#010x}; profile left unchanged")
     })?;
     if now != before {
         let mut setting = zeroed::<Setting>();
@@ -375,7 +381,7 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
-            requested = format_args!("{HEAP_BYTES:#010x}"),
+            requested = format_args!("{REQUESTED_VALUE:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
              run `vodka nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
@@ -383,7 +389,7 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
-            requested = format_args!("{HEAP_BYTES:#010x}"),
+            requested = format_args!("{REQUESTED_VALUE:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting could not be written; set it by hand in this program's \
              profile (NVIDIA Profile Inspector)"
